@@ -1719,7 +1719,7 @@ async def auto_import_stock_message(message):
             pass
 
 
-async def cleanup_expired_public_reward_codes():
+def cleanup_expired_public_reward_codes():
     c = database()
     try:
         now = datetime.now(timezone.utc).isoformat()
