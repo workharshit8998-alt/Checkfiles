@@ -5,7 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 from invite import install_invite_module
-from extract import extract_reward_from_message_link, ExtractError
+from extract import extract_public_codes_from_message, ExtractError
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
@@ -478,6 +478,19 @@ def database():
         guild INTEGER NOT NULL, message_id INTEGER NOT NULL, imported_at TEXT NOT NULL,
         PRIMARY KEY(guild,message_id)
     );
+    CREATE TABLE IF NOT EXISTS trg_public_reward_codes(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild INTEGER NOT NULL,
+        category_key TEXT NOT NULL,
+        reward_name TEXT NOT NULL,
+        code TEXT NOT NULL,
+        source_message_id INTEGER NOT NULL,
+        imported_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        UNIQUE(guild,category_key,reward_name,code,source_message_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_trg_public_reward_codes_expiry
+        ON trg_public_reward_codes(guild,expires_at);
     """)
     claim_columns={row[1] for row in c.execute("PRAGMA table_info(trg_stock_claims)").fetchall()}
     if "invite_cost" not in claim_columns:
@@ -1625,6 +1638,7 @@ def _message_has_reward_embed(message):
 async def auto_import_stock_message(message):
     if not message.guild or message.author.bot or not _message_has_reward_embed(message):
         return
+
     c = database()
     settings = c.execute(
         "SELECT channel_id FROM trg_stock_import_settings WHERE guild=?", (message.guild.id,)
@@ -1632,6 +1646,7 @@ async def auto_import_stock_message(message):
     if not settings or int(settings["channel_id"]) != message.channel.id:
         c.close()
         return
+
     targets = c.execute(
         "SELECT category_key,reward_name FROM trg_stock_import_targets WHERE guild=? ORDER BY category_key,reward_name",
         (message.guild.id,),
@@ -1639,7 +1654,8 @@ async def auto_import_stock_message(message):
     c.close()
     if not targets:
         return
-    # Only the server owner can place source embeds into this channel for importing.
+
+    # Preserve the existing owner-only import-channel restriction.
     if message.author.id != message.guild.owner_id:
         try:
             await message.channel.send("🔒 Auto-import skipped: only the server owner can post reward embeds in this channel.")
@@ -1647,35 +1663,31 @@ async def auto_import_stock_message(message):
             pass
         return
 
-    message_link = f"https://discord.com/channels/{message.guild.id}/{message.channel.id}/{message.id}"
     try:
-        extracted = await extract_reward_from_message_link(
-            bot, message.guild, message_link, allowed_channel_id=message.channel.id
-        )
-        values = extracted.stock_fields()
-        if extracted.attachments:
-            values["__trg_attachments"] = [
-                {"filename": a.filename, "content_type": a.content_type,
-                 "size": a.size, "data": base64.b64encode(a.data).decode("ascii")}
-                for a in extracted.attachments[:10]
-            ]
-        payload = json.dumps(values, ensure_ascii=False)
-        if len(payload.encode("utf-8")) > 32 * 1024 * 1024:
-            raise ExtractError("The extracted reward and files are too large to store.")
-        now = datetime.now(timezone.utc).isoformat()
+        codes = extract_public_codes_from_message(message)
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        expires = (now_dt + __import__("datetime").timedelta(hours=48)).isoformat()
+
         c = database()
         try:
             c.execute("BEGIN IMMEDIATE")
+            # Keep duplicate-message protection from the existing importer.
             c.execute(
                 "INSERT INTO trg_stock_imported_messages(guild,message_id,imported_at) VALUES(?,?,?)",
                 (message.guild.id, message.id, now),
             )
+            inserted = 0
             for target in targets:
-                c.execute(
-                    "INSERT INTO trg_stock_items(guild,category_key,reward_name,fields_json,active,created_at,updated_at) "
-                    "VALUES(?,?,?,?,1,?,?)",
-                    (message.guild.id, target["category_key"], target["reward_name"], payload, now, now),
-                )
+                for code in codes:
+                    cur = c.execute(
+                        "INSERT OR IGNORE INTO trg_public_reward_codes"
+                        "(guild,category_key,reward_name,code,source_message_id,imported_at,expires_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (message.guild.id, target["category_key"], target["reward_name"],
+                         code, message.id, now, expires),
+                    )
+                    inserted += cur.rowcount
             c.commit()
         except sqlite3.IntegrityError:
             c.rollback()
@@ -1691,32 +1703,31 @@ async def auto_import_stock_message(message):
                 pass
 
         names = ", ".join(f"**{x['reward_name']}**" for x in targets)
-        note = f"\n⚠️ {len(extracted.warnings)} file warning(s): " + "; ".join(extracted.warnings[:2]) if extracted.warnings else ""
         await message.channel.send(
-            f"✅ Auto-imported this embed into **{len(targets)} reward stock(s)**: {names}. "
-            f"Saved {len(values)} approved fields and {len(extracted.attachments)} file(s).{note}"
+            f"✅ Imported **{len(codes)} public redeem code(s)** into "
+            f"**{len(targets)} selected reward(s)** ({inserted} new records). "
+            "Each code expires individually after **48 hours**."
         )
-        # Keep existing behavior: try queued claims for each reward that just received stock.
-        for target in targets:
-            c = database()
-            pending = [row["id"] for row in c.execute(
-                "SELECT id FROM trg_stock_claims WHERE guild=? AND category_key=? AND reward_name=? AND status='pending' ORDER BY created_at",
-                (message.guild.id, target["category_key"], target["reward_name"]),
-            ).fetchall()]
-            c.close()
-            for claim_id in pending:
-                try:
-                    await deliver_real_reward(message.guild, claim_id, "auto-import")
-                except Exception as ex:
-                    print("Auto-import pending claim remains queued:", claim_id, repr(ex))
     except ExtractError as ex:
-        await message.channel.send(f"❌ Auto-import failed: {str(ex)[:250]}")
+        # Ignore unrelated forwarded embeds without posting noisy errors.
+        print("Public-code import skipped:", str(ex)[:180])
     except Exception as ex:
-        print("Automatic reward stock import failed:", repr(ex))
+        print("Public-code import failed:", repr(ex))
         try:
-            await message.channel.send("❌ Auto-import failed. Check the bot logs; no stock confirmation was issued.")
+            await message.channel.send("❌ Public-code import failed. Check the bot logs.")
         except Exception:
             pass
+
+
+async def cleanup_expired_public_reward_codes():
+    c = database()
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        cur = c.execute("DELETE FROM trg_public_reward_codes WHERE expires_at<=?", (now,))
+        c.commit()
+        return cur.rowcount
+    finally:
+        c.close()
 
 
 @bot.event
@@ -1763,6 +1774,19 @@ async def sync_commands_error(ctx, error):
 
 @bot.event
 async def on_ready():
+    if not getattr(bot, "_public_code_cleanup_started", False):
+        bot._public_code_cleanup_started = True
+        async def _public_code_cleanup_loop():
+            await bot.wait_until_ready()
+            while not bot.is_closed():
+                try:
+                    removed = await asyncio.to_thread(cleanup_expired_public_reward_codes)
+                    if removed:
+                        print(f"[PublicCodeExpiry] Removed {removed} expired code(s).")
+                except Exception as cleanup_error:
+                    print("[PublicCodeExpiry] Cleanup failed:", repr(cleanup_error))
+                await asyncio.sleep(300)
+        bot.loop.create_task(_public_code_cleanup_loop())
     bot.add_view(Panel()); bot.add_view(CloseView())
     print(f"Ready as {bot.user}; connected to {len(bot.guilds)} server(s).")
     # Publish the same slash commands separately to every server this bot has joined.
