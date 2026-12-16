@@ -47,29 +47,58 @@ def _embed_text(embed: Any) -> str:
     return "\n".join(parts)
 
 
+def _message_texts(message: Any) -> list[str]:
+    """Collect ordinary message text and embed text, including snapshots."""
+    texts: list[str] = []
+    content = getattr(message, "content", None)
+    if content:
+        texts.append(str(content))
+
+    for embed in _message_embeds(message):
+        texts.append(_embed_text(embed))
+
+    snapshots = (
+        getattr(message, "message_snapshots", None)
+        or getattr(message, "snapshots", None)
+        or []
+    )
+    for snapshot in snapshots:
+        original = getattr(snapshot, "message", snapshot)
+        snapshot_content = getattr(original, "content", None)
+        if snapshot_content:
+            texts.append(str(snapshot_content))
+
+    return texts
+
+
 def extract_public_codes_from_message(message: Any) -> list[str]:
     """Return unique public codes found only inside labelled fenced blocks."""
     # Status-only Hypixel/Donut posts may include a fenced authentication-like
-    # blob. Recognise the post format, but deliberately do not inspect, extract,
-    # store, or return the contents of that block.
+    # blob. Recognise the post format without reading or extracting its contents.
     status_post_re = re.compile(
-        r"(?is)hypixel.{0,100}\bblocked\b.{0,200}donut.{0,100}\bbanned\b"
+        r"(?is)hypixel.{0,150}\\bblocked\\b.{0,250}donut.{0,150}\\bbanned\\b"
     )
+    texts = _message_texts(message)
+
+    # A recognised status report is deliberately a quiet no-op, regardless of
+    # whether Discord supplied it as message content or an embed.
+    if any(
+        status_post_re.search(text) and FENCED_BLOCK_RE.search(text)
+        for text in texts
+    ):
+        return []
+
     results: list[str] = []
     seen: set[str] = set()
 
-    for embed in _message_embeds(message):
-        text = _embed_text(embed)
-        if status_post_re.search(text) and FENCED_BLOCK_RE.search(text):
-            # This is a status report, not a public redeem-code post.
-            continue
+    for text in texts:
         if not PUBLIC_LABEL_RE.search(text):
             continue
 
         for block in FENCED_BLOCK_RE.findall(text):
             candidate = block.strip()
             # Require exactly one code on a single line.
-            if "\n" in candidate or "\r" in candidate:
+            if "\\n" in candidate or "\\r" in candidate:
                 continue
             if not SAFE_CODE_RE.fullmatch(candidate):
                 continue
@@ -79,13 +108,6 @@ def extract_public_codes_from_message(message: Any) -> list[str]:
                 results.append(candidate)
 
     if not results:
-        # A recognised status-only post is intentionally a quiet no-op.
-        if any(
-            status_post_re.search(_embed_text(embed))
-            and FENCED_BLOCK_RE.search(_embed_text(embed))
-            for embed in _message_embeds(message)
-        ):
-            return []
         raise ExtractError(
             "No labelled public redeem code was found inside a triple-backtick block."
         )
