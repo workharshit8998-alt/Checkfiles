@@ -73,19 +73,16 @@ def _message_texts(message: Any) -> list[str]:
 
 def extract_public_codes_from_message(message: Any) -> list[str]:
     """Return unique public codes found only inside labelled fenced blocks."""
-    # Status-only Hypixel/Donut posts may include a fenced authentication-like
-    # blob. Recognise the post format without reading or extracting its contents.
-    status_post_re = re.compile(
-        r"(?is)hypixel.{0,150}\bblocked\b.{0,250}donut.{0,150}\bbanned\b"
-    )
+    # This forwarded Hypixel/Donut status post is not a public redeem-code
+    # source. Its long fenced payload may be account/session data, so identify
+    # the heading and skip the entire message without inspecting that payload.
     texts = _message_texts(message)
-
-    # A recognised status report is deliberately a quiet no-op, regardless of
-    # whether Discord supplied it as message content or an embed.
-    if any(
-        status_post_re.search(text) and FENCED_BLOCK_RE.search(text)
-        for text in texts
-    ):
+    combined_text = "\n".join(texts)
+    status_post_re = re.compile(
+        r"(?is)hypixel[\s\S]{0,200}?\bblocked\b"
+        r"[\s\S]{0,300}?donut[\s\S]{0,200}?\bbanned\b"
+    )
+    if status_post_re.search(combined_text):
         return []
 
     results: list[str] = []
