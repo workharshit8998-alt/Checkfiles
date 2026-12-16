@@ -76,7 +76,7 @@ def extract_public_codes_from_message(message: Any) -> list[str]:
     # Status-only Hypixel/Donut posts may include a fenced authentication-like
     # blob. Recognise the post format without reading or extracting its contents.
     status_post_re = re.compile(
-        r"(?is)hypixel.{0,150}\\bblocked\\b.{0,250}donut.{0,150}\\bbanned\\b"
+        r"(?is)hypixel.{0,150}\bblocked\b.{0,250}donut.{0,150}\bbanned\b"
     )
     texts = _message_texts(message)
 
@@ -98,7 +98,7 @@ def extract_public_codes_from_message(message: Any) -> list[str]:
         for block in FENCED_BLOCK_RE.findall(text):
             candidate = block.strip()
             # Require exactly one code on a single line.
-            if "\\n" in candidate or "\\r" in candidate:
+            if "\n" in candidate or "\r" in candidate:
                 continue
             if not SAFE_CODE_RE.fullmatch(candidate):
                 continue
