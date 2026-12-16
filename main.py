@@ -1642,6 +1642,12 @@ async def auto_import_stock_message(message):
 
     try:
         codes = extract_public_codes_from_message(message)
+        if not codes:
+            await message.channel.send(
+                "ℹ️ Status embed detected — skipped. No public redeem codes were imported."
+            )
+            return
+
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         expires = (now_dt + __import__("datetime").timedelta(hours=48)).isoformat()
