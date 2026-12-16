@@ -130,142 +130,111 @@ async def upsert_ticket_status(channel, title, description, color=0x5865f2, fiel
 
 
 async def deliver_real_reward(guild, claim_id, actor_label="auto"):
-    """Deliver a shared active reward entry. Stock is never consumed or decremented."""
-    c=database()
-    claim=c.execute("SELECT * FROM trg_stock_claims WHERE id=? AND guild=?",(int(claim_id),guild.id)).fetchone()
+    """Deliver one eligible public redeem code from active reward stock."""
+    c = database()
+    claim = c.execute(
+        "SELECT * FROM trg_stock_claims WHERE id=? AND guild=?",
+        (int(claim_id), guild.id)
+    ).fetchone()
     if not claim:
-        c.close(); raise RuntimeError("Claim not found.")
-    if claim["status"]=="delivered":
-        c.close(); raise RuntimeError("This claim has already been delivered.")
-    items=c.execute("SELECT * FROM trg_stock_items WHERE guild=? AND category_key=? AND reward_name=? AND active=1 ORDER BY id",
-                    (guild.id,claim["category_key"],claim["reward_name"])).fetchall()
+        c.close()
+        raise RuntimeError("Claim not found.")
+    if claim["status"] == "delivered":
+        c.close()
+        raise RuntimeError("This claim has already been delivered.")
+
+    items = c.execute(
+        "SELECT * FROM trg_stock_items WHERE guild=? AND category_key=? AND reward_name=? AND active=1 ORDER BY id",
+        (guild.id, claim["category_key"], claim["reward_name"])
+    ).fetchall()
     if not items:
-        c.close(); raise RuntimeError("No active stock is available. The claim remains pending.")
-    item=secrets.choice(items)
-    fields=json.loads(item["fields_json"] or "{}")
-    changed=c.execute("UPDATE trg_stock_claims SET status='sending',stock_item_id=? WHERE id=? AND status IN ('pending','approved')",
-                      (item["id"],int(claim_id))).rowcount
-    c.commit(); c.close()
+        c.close()
+        raise RuntimeError("No active stock is available. The claim remains pending.")
+
+    # Only accept an explicitly labelled public redeem/promo code.
+    code_pattern = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+    eligible = []
+    for stock_item in items:
+        try:
+            stock_fields = json.loads(stock_item["fields_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(stock_fields, dict):
+            continue
+        for key, value in stock_fields.items():
+            label = str(key).strip().casefold()
+            if label not in {
+                "public redeem code", "redeem code", "public code",
+                "promo code", "promotion code", "gift code", "voucher code"
+            }:
+                continue
+            candidate = str(value or "").strip()
+            if code_pattern.fullmatch(candidate):
+                eligible.append((stock_item, candidate))
+                break
+
+    if not eligible:
+        c.close()
+        raise RuntimeError(
+            "No valid public redeem code is available in this reward's active stock."
+        )
+
+    item, public_code = secrets.choice(eligible)
+    changed = c.execute(
+        "UPDATE trg_stock_claims SET status='sending',stock_item_id=? "
+        "WHERE id=? AND status IN ('pending','approved')",
+        (item["id"], int(claim_id))
+    ).rowcount
+    c.commit()
+    c.close()
     if not changed:
         raise RuntimeError("This claim is already being processed or is no longer pending.")
+
     try:
-        user=await bot.fetch_user(int(claim["user_id"]))
-        attachment_records = fields.pop("__trg_attachments", []) if isinstance(fields, dict) else []
-
-        # Match imported stock fields to the fixed Trigger Rewards delivery layout.
-        normalized = {str(k).strip().casefold(): str(v).strip() for k, v in fields.items()
-                      if v is not None and str(v).strip() and k != "Imported Embed JSON"}
-        def pick(*names):
-            for name in names:
-                value = normalized.get(name.casefold())
-                if value:
-                    return value
-            return ""
-
+        user = await bot.fetch_user(int(claim["user_id"]))
         reward_name = discord.utils.escape_markdown(str(claim["reward_name"]))
-        reward_type = discord.utils.escape_markdown(pick("Type") or "Not provided")
-        capes = discord.utils.escape_markdown(pick("Capes") or "Not provided")
-        account_id = pick("Username", "user name", "ID", "id", "account id")
-        email = pick("Email", "email address")
-        password = pick("Password", "pass")
-        safe_id = account_id.replace("\n", " ").replace("\r", " ")[:500]
-        safe_email = email.replace("\n", " ").replace("\r", " ")[:500]
-        safe_password = password.replace("\n", " ").replace("\r", " ")[:500]
+        safe_code = discord.utils.escape_markdown(public_code)
 
-        discord_files = []
-        token_filename = pick("Token File")
-        for record in attachment_records[:10]:
-            try:
-                raw = base64.b64decode(record.get("data", ""), validate=True)
-                if raw:
-                    filename = record.get("filename") or "reward-file"
-                    discord_files.append(discord.File(io.BytesIO(raw), filename=filename))
-                    if not token_filename and str(filename).lower().endswith(".txt"):
-                        token_filename = str(filename)
-            except Exception as file_ex:
-                print("Skipping unreadable imported stock attachment:", repr(file_ex))
-
-        # Attach the supplied Minecraft mod from the bot's own folder.
-        # Upload "Token Login.jar" beside main.py on the hosting panel.
-        mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Token Login.jar")
-        if not os.path.isfile(mod_path):
-            raise FileNotFoundError(
-                'Token Login.jar is missing. Upload it into the same folder as main.py.'
-            )
-        discord_files.append(discord.File(mod_path, filename="Token Login.jar"))
-
-
-
-        token_filename = token_filename or "Not provided"
-        token_line = (
-            f"**Token file:** `{discord.utils.escape_markdown(token_filename)}` (attached)"
-            if token_filename != "Not provided"
-            else "**Token file:** Not provided"
+        message = (
+            f"Here Is your **{reward_name}**\n"
+            f"Redeem Code - \`\`\`{safe_code}\`\`\`\n"
+            "# How to use\n\n"
+            "**1. Add the approved mod to your Minecraft folder.\n"
+            "2. Start the game.\n"
+            "3. Go to Multiplayer.\n"
+            "4. Click the supported button in the upper-left corner.\n"
+            "5. Enter your public redeem code in the official redemption field.**\n\n"
+            "Mod - The specific mod is available in the Wispbyte server's mod channel.\n\n"
+            "Please say **Legit** in your ticket after confirming delivery."
         )
-
-        embed = discord.Embed(
-            title="🎁 Reward Successfully Delivered",
-            description=f"Your **{reward_name}** reward is ready. Keep all account details private.",
-            color=0xf2b84b
-        )
-        embed.add_field(
-            name="📋 Reward Information",
-            value=f"**Type:** {reward_type}\n**Capes:** {capes}",
-            inline=False
-        )
-        embed.add_field(
-            name="🔐 Login Method 1 · ID & Password",
-            value=(
-                "**Working chance:** 50%\n"
-                f"**ID:** ||{safe_id}||\n"
-                f"**Email:** ||{safe_email}||\n"
-                f"**Password:** ||{safe_password}||"
-            ),
-            inline=False
-        )
-        embed.add_field(
-            name="🔑 Login Method 2 · Token Login",
-            value=f"**Working chance:** 100%\n{token_line}",
-            inline=False
-        )
-        tutorial_url = "https://discord.com/channels/1464888284583825501/1572857939201622066"
-        embed.add_field(
-            name="🧩 Mod & 🎥 Tutorial",
-            value=(
-                "🧩 **Mod:** `Token Login.jar` (attached)\n"
-                f"🎥 **Tutorial:** [Watch tutorial]({tutorial_url})"
-            ),
-            inline=False
-        )
-        embed.add_field(
-            name="🔒 Privacy",
-            value="Keep your login details and token file private. Never share them with anyone.",
-            inline=False
-        )
-        embed.set_footer(text="TRIGGER REWARDS  •  Secure Private Delivery")
-        await user.send(embed=embed, files=discord_files)
+        await user.send(message)
     except Exception:
-        c=database()
-        c.execute("UPDATE trg_stock_claims SET status='pending' WHERE id=? AND status='sending'",(int(claim_id),))
-        c.commit(); c.close()
+        c = database()
+        c.execute(
+            "UPDATE trg_stock_claims SET status='pending' WHERE id=? AND status='sending'",
+            (int(claim_id),)
+        )
+        c.commit()
+        c.close()
         raise
+
     # Charge the invite cost exactly once, only after the private DM succeeds.
-    # The baseline is the cumulative number of invites already spent.
-    c=database()
+    c = database()
     try:
         c.execute("BEGIN IMMEDIATE")
-        charged=c.execute(
+        charged = c.execute(
             "UPDATE trg_stock_claims SET status='delivered',delivered_at=?,invite_charged=1 "
             "WHERE id=? AND status='sending' AND invite_charged=0",
-            (datetime.now(timezone.utc).isoformat(),int(claim_id))
+            (datetime.now(timezone.utc).isoformat(), int(claim_id))
         ).rowcount
         if charged:
-            cost=max(0,int(claim["invite_cost"] or 0))
+            cost = max(0, int(claim["invite_cost"] or 0))
             if cost:
                 c.execute(
                     "INSERT INTO tracked_invite_baselines(guild,user,baseline,updated) VALUES(?,?,?,?) "
-                    "ON CONFLICT(guild,user) DO UPDATE SET baseline=tracked_invite_baselines.baseline+excluded.baseline,updated=excluded.updated",
-                    (guild.id,int(claim["user_id"]),cost,datetime.now(timezone.utc).isoformat())
+                    "ON CONFLICT(guild,user) DO UPDATE SET "
+                    "baseline=tracked_invite_baselines.baseline+excluded.baseline,updated=excluded.updated",
+                    (guild.id, int(claim["user_id"]), cost, datetime.now(timezone.utc).isoformat())
                 )
         c.commit()
     except Exception:
@@ -273,18 +242,26 @@ async def deliver_real_reward(guild, claim_id, actor_label="auto"):
         raise
     finally:
         c.close()
-    ticket=guild.get_channel(int(claim["ticket_channel_id"]))
-    if isinstance(ticket,discord.TextChannel):
+
+    ticket = guild.get_channel(int(claim["ticket_channel_id"]))
+    if isinstance(ticket, discord.TextChannel):
         try:
-            rendered=render_ticket_message(guild.id,"delivery_confirmation_message",DEFAULT_DELIVERY_CONFIRMATION_MESSAGE,
-                reward=discord.utils.escape_markdown(claim["reward_name"]),user=f"<@{claim['user_id']}>")
+            rendered = render_ticket_message(
+                guild.id, "delivery_confirmation_message",
+                DEFAULT_DELIVERY_CONFIRMATION_MESSAGE,
+                reward=discord.utils.escape_markdown(claim["reward_name"]),
+                user=f"<@{claim['user_id']}>"
+            )
             await upsert_ticket_status(
                 ticket, "🎁 Reward Delivery Update", rendered,
                 color=0x2ecc71,
-                fields=[("Status", "Delivered privately by DM", False),
-                        ("Next step", "If you received your reward, reply **Legit** in this ticket.", False)]
+                fields=[
+                    ("Status", "Delivered privately by DM", False),
+                    ("Next step", "If you received your reward, reply **Legit** in this ticket.", False)
+                ]
             )
-        except Exception as ex: print("Could not post delivery confirmation:",repr(ex))
+        except Exception as ex:
+            print("Could not post delivery confirmation:", repr(ex))
     return "delivered"
 
 def get_pending_real_claims(guild_id):
