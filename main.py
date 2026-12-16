@@ -197,7 +197,7 @@ async def deliver_real_reward(guild, claim_id, actor_label="auto"):
 
         message = (
             f"Here Is your **{reward_name}**\n"
-            f"Redeem Code - \`\`\`{safe_code}\`\`\`\n"
+            f"Redeem Code - ```{safe_code}```\n"
             "# How to use\n\n"
             "**1. Add the approved mod to your Minecraft folder.\n"
             "2. Start the game.\n"
