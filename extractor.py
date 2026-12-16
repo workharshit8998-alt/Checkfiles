@@ -49,11 +49,20 @@ def _embed_text(embed: Any) -> str:
 
 def extract_public_codes_from_message(message: Any) -> list[str]:
     """Return unique public codes found only inside labelled fenced blocks."""
+    # Status-only Hypixel/Donut posts may include a fenced authentication-like
+    # blob. Recognise the post format, but deliberately do not inspect, extract,
+    # store, or return the contents of that block.
+    status_post_re = re.compile(
+        r"(?is)hypixel.{0,100}\bblocked\b.{0,200}donut.{0,100}\bbanned\b"
+    )
     results: list[str] = []
     seen: set[str] = set()
 
     for embed in _message_embeds(message):
         text = _embed_text(embed)
+        if status_post_re.search(text) and FENCED_BLOCK_RE.search(text):
+            # This is a status report, not a public redeem-code post.
+            continue
         if not PUBLIC_LABEL_RE.search(text):
             continue
 
@@ -70,6 +79,13 @@ def extract_public_codes_from_message(message: Any) -> list[str]:
                 results.append(candidate)
 
     if not results:
+        # A recognised status-only post is intentionally a quiet no-op.
+        if any(
+            status_post_re.search(_embed_text(embed))
+            and FENCED_BLOCK_RE.search(_embed_text(embed))
+            for embed in _message_embeds(message)
+        ):
+            return []
         raise ExtractError(
             "No labelled public redeem code was found inside a triple-backtick block."
         )
